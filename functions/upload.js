@@ -1,5 +1,44 @@
 import { errorHandling, telemetryData } from "./utils/middleware";
 
+// 安全的文件类型白名单
+const ALLOWED_MIME_TYPES = {
+    // 图片类型
+    'image/jpeg': 'sendPhoto',
+    'image/png': 'sendPhoto',
+    'image/webp': 'sendPhoto',
+    'image/gif': 'sendPhoto',
+    'image/bmp': 'sendPhoto',
+    'image/tiff': 'sendPhoto',
+    'image/svg+xml': 'sendPhoto',
+    // 音频类型
+    'audio/mpeg': 'sendAudio',
+    'audio/wav': 'sendAudio',
+    'audio/aac': 'sendAudio',
+    'audio/ogg': 'sendAudio',
+    'audio/flac': 'sendAudio',
+    'audio/m4a': 'sendAudio',
+    'audio/webm': 'sendAudio',
+    // 视频类型
+    'video/mp4': 'sendVideo',
+    'video/webm': 'sendVideo',
+    'video/quicktime': 'sendVideo',
+    'video/x-msvideo': 'sendVideo',
+    'video/x-matroska': 'sendVideo',
+    'video/mpeg': 'sendVideo',
+    'video/ogg': 'sendVideo',
+};
+
+// 安全的文件扩展名白名单
+const ALLOWED_EXTENSIONS = new Set([
+    'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tiff', 'tif', 'svg',
+    'mp3', 'wav', 'aac', 'ogg', 'flac', 'm4a', 'weba', 'webm',
+    'mp4', 'webm', 'mov', 'avi', 'mkv', 'mpeg', 'ogv'
+]);
+
+// 文件大小限制（单位：字节）
+const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB
+const MIN_FILE_SIZE = 1; // 最小1字节
+
 export async function onRequestPost(context) {
     const { request, env } = context;
 
@@ -17,25 +56,41 @@ export async function onRequestPost(context) {
 
         const fileName = uploadFile.name;
         const fileExtension = fileName.split('.').pop().toLowerCase();
+        const fileSize = uploadFile.size;
+        const mimeType = uploadFile.type || 'application/octet-stream';
+
+        // 验证文件扩展名
+        if (!ALLOWED_EXTENSIONS.has(fileExtension)) {
+            throw new Error(`File type .${fileExtension} is not allowed. Only image, audio, and video files are accepted.`);
+        }
+
+        // 验证MIME类型
+        if (!ALLOWED_MIME_TYPES[mimeType]) {
+            throw new Error(`MIME type "${mimeType}" is not allowed. Only specific image, audio, and video formats are accepted.`);
+        }
+
+        // 验证文件大小
+        if (fileSize < MIN_FILE_SIZE) {
+            throw new Error('File size is too small');
+        }
+
+        if (fileSize > MAX_FILE_SIZE) {
+            throw new Error(`File size exceeds maximum limit of ${MAX_FILE_SIZE / (1024 * 1024)}MB`);
+        }
 
         const telegramFormData = new FormData();
         telegramFormData.append("chat_id", env.TG_Chat_ID);
 
-        // 根据文件类型选择合适的上传方式
-        let apiEndpoint;
-        if (uploadFile.type.startsWith('image/')) {
-            telegramFormData.append("photo", uploadFile);
-            apiEndpoint = 'sendPhoto';
-        } else if (uploadFile.type.startsWith('audio/')) {
-            telegramFormData.append("audio", uploadFile);
-            apiEndpoint = 'sendAudio';
-        } else if (uploadFile.type.startsWith('video/')) {
-            telegramFormData.append("video", uploadFile);
-            apiEndpoint = 'sendVideo';
-        } else {
-            telegramFormData.append("document", uploadFile);
-            apiEndpoint = 'sendDocument';
-        }
+        // 选择合适的上传方式
+        const apiEndpoint = ALLOWED_MIME_TYPES[mimeType];
+        const apiMethodMap = {
+            'sendPhoto': 'photo',
+            'sendAudio': 'audio',
+            'sendVideo': 'video',
+        };
+
+        const fieldName = apiMethodMap[apiEndpoint] || 'document';
+        telegramFormData.append(fieldName, uploadFile);
 
         const result = await sendToTelegram(telegramFormData, apiEndpoint, env);
 
@@ -58,7 +113,8 @@ export async function onRequestPost(context) {
                     Label: "None",
                     liked: false,
                     fileName: fileName,
-                    fileSize: uploadFile.size,
+                    fileSize: fileSize,
+                    uploadedAt: new Date().toISOString(),
                 }
             });
         }
@@ -75,7 +131,7 @@ export async function onRequestPost(context) {
         return new Response(
             JSON.stringify({ error: error.message }),
             {
-                status: 500,
+                status: 400,
                 headers: { 'Content-Type': 'application/json' }
             }
         );
@@ -91,7 +147,6 @@ function getFileId(response) {
             (prev.file_size > current.file_size) ? prev : current
         ).file_id;
     }
-    if (result.document) return result.document.file_id;
     if (result.video) return result.video.file_id;
     if (result.audio) return result.audio.file_id;
 
@@ -110,13 +165,11 @@ async function sendToTelegram(formData, apiEndpoint, env, retryCount = 0) {
             return { success: true, data: responseData };
         }
 
-        // 图片上传失败时转为文档方式重试
-        if (retryCount < MAX_RETRIES && apiEndpoint === 'sendPhoto') {
-            console.log('Retrying image as document...');
-            const newFormData = new FormData();
-            newFormData.append('chat_id', formData.get('chat_id'));
-            newFormData.append('document', formData.get('photo'));
-            return await sendToTelegram(newFormData, 'sendDocument', env, retryCount + 1);
+        // 失败时重试
+        if (retryCount < MAX_RETRIES) {
+            console.log(`Upload failed, retrying... (attempt ${retryCount + 1}/${MAX_RETRIES})`);
+            await new Promise(resolve => setTimeout(resolve, 1000 * (retryCount + 1)));
+            return await sendToTelegram(formData, apiEndpoint, env, retryCount + 1);
         }
 
         return {
